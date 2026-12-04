@@ -1,0 +1,38 @@
+# agentbox-serve 默认配置（不含密钥；敏感值通过环境变量或 config.local.yaml 注入）
+# 注意：遵循 gox/config 规范，YAML key 不使用下划线以兼容环境变量自动映射。
+
+server:
+  http: ":8080"
+  publicurl: "http://127.0.0.1:8080"
+  # token 通过环境变量 SERVER_TOKEN 注入，切勿提交明文
+
+log:
+  level: "info"
+  format: "json"
+  output: "stdout"
+
+agent:
+  name: "agentbox"
+  description: "AgentBox Claude Code API and A2A service"
+  workdir: "/workspace"
+  binary: "claude"
+  permissionmode: "bypassPermissions"
+  allowedtools:
+    - "Read"
+    - "Glob"
+    - "Grep"
+  systemprompt: ""
+  maxconcurrency: 4
+  maxbudgetusd: 2.0
+  timeoutseconds: 300
+  skills:
+    - id: "general"
+      name: "General Assistant"
+      description: "Inspect workspace and execute bounded coding or diagnostic tasks"
+      tags:
+        - "coding"
+        - "diagnostics"
+
+a2a:
+  maxhops: 3
+  peers: []

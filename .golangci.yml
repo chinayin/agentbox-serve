@@ -1,0 +1,21 @@
+version: "2"
+
+linters:
+  default: standard
+  enable:
+    - gocyclo
+    - gocognit
+    - revive
+  settings:
+    gocyclo:
+      min-complexity: 15
+    gocognit:
+      min-complexity: 20
+    revive:
+      rules:
+        - name: max-control-nesting
+          arguments: [4]
+
+formatters:
+  enable:
+    - gofmt

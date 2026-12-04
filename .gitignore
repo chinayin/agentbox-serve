@@ -1,0 +1,33 @@
+# Secrets and local overrides; only the examples are tracked
+.env
+.env.*
+!.env.example
+
+# Machine-local artifacts: exports, e2e output, virtualenvs
+/local/
+
+# OS and editors
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Agent tooling
+.claude/worktrees/
+.superpowers/
+.worktrees/
+.codegraph/
+.kiro/
+
+# Build output and the pinned tools downloaded into bin/
+bin/
+dist/
+
+# Local config overrides
+config/*.local.yaml
+
+# Written into the work tree by CI jobs; goreleaser refuses a dirty tree
+.cache/
+.go/
+.go-build.json
