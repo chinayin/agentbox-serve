@@ -4,14 +4,20 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
 	goxconfig "github.com/chinayin/gox/config"
+	"github.com/goccy/go-yaml"
+	"github.com/pelletier/go-toml/v2"
 
 	"github.com/chinayin/agentbox-serve/internal/a2abridge"
 	"github.com/chinayin/agentbox-serve/internal/runner"
 )
+
+var placeholderPattern = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
 
 // AppConfig 定义 agentbox-serve 的完整配置结构（遵循 gox/config 无下划线键名约定）。
 type AppConfig struct {
@@ -83,47 +89,97 @@ func (c *AppConfig) SetDefaults(set goxconfig.DefaultOption) {
 	set("a2a.maxhops", 3)
 }
 
-// loadConfig 通过 gox/config 加载配置文件，并支持在未提供配置文件时回退至默认值与环境变量。
+// loadConfig 通过 gox/config 加载配置文件（兼容 .yaml 与 agentbox 挂载契约的 .toml），
+// 未提供配置文件时回退至默认值与环境变量。
 func loadConfig(path string) (AppConfig, error) {
-	var cfg AppConfig
-	loader := goxconfig.NewLoader()
-
-	if path != "" {
-		if _, err := os.Stat(path); err != nil {
-			if errors.Is(err, os.ErrNotExist) && path == defaultConfigPath {
-				return loadDefaultConfig()
-			}
-			return cfg, fmt.Errorf("config: stat %q: %w", path, err)
-		}
-		if err := loader.Load(path, &cfg); err != nil {
-			return cfg, fmt.Errorf("config: load %q: %w", path, err)
-		}
-		normalizeConfig(&cfg)
-		return cfg, nil
+	if path == "" {
+		return loadDefaultConfig()
 	}
-
-	return loadDefaultConfig()
+	if _, err := os.Stat(path); err != nil {
+		if errors.Is(err, os.ErrNotExist) && path == defaultConfigPath {
+			return loadDefaultConfig()
+		}
+		return AppConfig{}, fmt.Errorf("config: stat %q: %w", path, err)
+	}
+	if strings.EqualFold(filepath.Ext(path), ".toml") {
+		return loadTOMLConfig(path)
+	}
+	var cfg AppConfig
+	if err := goxconfig.NewLoader().Load(path, &cfg); err != nil {
+		return cfg, fmt.Errorf("config: load %q: %w", path, err)
+	}
+	normalizeConfig(&cfg)
+	return cfg, nil
 }
 
-func loadDefaultConfig() (AppConfig, error) {
-	tmp, err := os.CreateTemp("", "agentbox-serve-default-*.yaml")
+// loadTOMLConfig 解析 TOML 文件并展开其中的 ${VAR} 占位符，再交由 gox/config 叠加默认值与环境变量。
+func loadTOMLConfig(path string) (AppConfig, error) {
+	raw, err := os.ReadFile(path)
 	if err != nil {
-		return AppConfig{}, fmt.Errorf("config: create temp default file: %w", err)
+		return AppConfig{}, fmt.Errorf("config: read toml %q: %w", path, err)
+	}
+	var data map[string]any
+	if err := toml.Unmarshal(raw, &data); err != nil {
+		return AppConfig{}, fmt.Errorf("config: parse toml %q: %w", path, err)
+	}
+	expanded := expandPlaceholders(data)
+	yamlBytes, err := yaml.Marshal(expanded)
+	if err != nil {
+		return AppConfig{}, fmt.Errorf("config: convert toml to yaml: %w", err)
+	}
+	return loadYAMLBytes(yamlBytes)
+}
+
+func loadYAMLBytes(data []byte) (AppConfig, error) {
+	tmp, err := os.CreateTemp("", "agentbox-serve-*.yaml")
+	if err != nil {
+		return AppConfig{}, fmt.Errorf("config: create temp yaml: %w", err)
 	}
 	name := tmp.Name()
 	defer func() { _ = os.Remove(name) }()
-	if _, err := tmp.WriteString("{}\n"); err != nil {
+	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
-		return AppConfig{}, fmt.Errorf("config: write temp default file: %w", err)
+		return AppConfig{}, fmt.Errorf("config: write temp yaml: %w", err)
 	}
 	_ = tmp.Close()
 
 	var cfg AppConfig
 	if err := goxconfig.NewLoader().Load(name, &cfg); err != nil {
-		return cfg, fmt.Errorf("config: load defaults: %w", err)
+		return cfg, fmt.Errorf("config: load yaml: %w", err)
 	}
 	normalizeConfig(&cfg)
 	return cfg, nil
+}
+
+func expandPlaceholders(v any) any {
+	switch node := v.(type) {
+	case string:
+		return placeholderPattern.ReplaceAllStringFunc(node, func(m string) string {
+			sub := placeholderPattern.FindStringSubmatch(m)
+			if len(sub) == 2 {
+				return os.Getenv(sub[1])
+			}
+			return m
+		})
+	case map[string]any:
+		out := make(map[string]any, len(node))
+		for k, val := range node {
+			out[k] = expandPlaceholders(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(node))
+		for i, item := range node {
+			out[i] = expandPlaceholders(item)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func loadDefaultConfig() (AppConfig, error) {
+	return loadYAMLBytes([]byte("{}\n"))
 }
 
 func normalizeConfig(cfg *AppConfig) {
