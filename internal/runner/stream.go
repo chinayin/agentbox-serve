@@ -26,8 +26,16 @@ type InteractiveSession struct {
 }
 
 // StartInteractiveSession 启动一个双向流式 Claude Code 会话。
+// 多用户模式下拒绝：长驻进程没有单次超时与预算上限，也不按用户隔离。
 func (r *ClaudeRunner) StartInteractiveSession(ctx context.Context, req RunRequest) (*InteractiveSession, error) {
+	if r.multiUser() {
+		return nil, ErrInteractiveDisabled
+	}
 	workDir, err := r.resolveWorkDir(req.WorkDir)
+	if err != nil {
+		return nil, err
+	}
+	env, err := r.buildChildEnv(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -39,7 +47,7 @@ func (r *ClaudeRunner) StartInteractiveSession(ctx context.Context, req RunReque
 	args := r.buildInteractiveArgs(req)
 	cmd := exec.Command(r.opts.Binary, args...)
 	cmd.Dir = workDir
-	cmd.Env = r.buildChildEnv(ctx)
+	cmd.Env = env
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	stdin, err := cmd.StdinPipe()
@@ -89,7 +97,7 @@ func (r *ClaudeRunner) buildInteractiveArgs(req RunRequest) []string {
 	if req.Model != "" {
 		args = append(args, "--model", req.Model)
 	}
-	return args
+	return append(args, r.opts.ExtraArgs...)
 }
 
 // SendUserMessage 按 Claude Code stream-json 协议写入一条用户消息。

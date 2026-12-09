@@ -9,15 +9,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
-
-	"github.com/chinayin/agentbox-serve/internal/reqctx"
 )
 
 const (
@@ -32,6 +30,7 @@ const (
 type ClaudeRunner struct {
 	opts    Options
 	limiter *Limiter
+	scopes  *scopeRegistry
 }
 
 // NewClaudeRunner 创建 ClaudeRunner 实例并补全安全默认值。
@@ -48,9 +47,16 @@ func NewClaudeRunner(opts Options) *ClaudeRunner {
 	if opts.MaxTimeout <= 0 {
 		opts.MaxTimeout = defaultMaxTimeout
 	}
+	if opts.UserConfigRoot != "" {
+		// 相对路径会随子进程工作目录漂移，这里固定成绝对路径；Abs 只在取不到当前目录时失败，此时保留原值。
+		if abs, err := filepath.Abs(opts.UserConfigRoot); err == nil {
+			opts.UserConfigRoot = abs
+		}
+	}
 	return &ClaudeRunner{
 		opts:    opts,
 		limiter: NewLimiter(opts.MaxConcurrency),
+		scopes:  newScopeRegistry(),
 	}
 }
 
@@ -59,11 +65,18 @@ func (r *ClaudeRunner) Execute(ctx context.Context, runID string, req RunRequest
 	if strings.TrimSpace(req.Prompt) == "" {
 		return nil, ErrEmptyPrompt
 	}
+	if err := r.validateUser(req.User); err != nil {
+		return nil, err
+	}
 	workDir, err := r.resolveWorkDir(req.WorkDir)
 	if err != nil {
 		return nil, err
 	}
 	args, err := r.buildArgs(req)
+	if err != nil {
+		return nil, err
+	}
+	env, err := r.buildChildEnv(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -74,11 +87,23 @@ func (r *ClaudeRunner) Execute(ctx context.Context, runID string, req RunRequest
 	}
 	defer release()
 
+	// 运行密钥写在最后：请求即使被允许设置同名变量，生效的也是服务端生成的这一个。
+	runKey, closeScope, err := r.scopes.open(newRunScope(ctx, req))
+	if err != nil {
+		return nil, err
+	}
+	defer closeScope()
+	env = append(env, runKeyEnvName+"="+runKey)
+
 	timeout := r.effectiveTimeout(req.TimeoutSeconds)
 	execCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	return r.runProcess(execCtx, ctx, runID, workDir, args, onEvent)
+	res, err := r.runProcess(execCtx, ctx, runID, workDir, args, env, onEvent)
+	if res != nil {
+		res.User = req.User
+	}
+	return res, err
 }
 
 // buildArgs 将 RunRequest 与服务端默认护栏映射为 claude CLI 参数。
@@ -115,14 +140,24 @@ func (r *ClaudeRunner) buildArgs(req RunRequest) ([]string, error) {
 		}
 		args = append(args, "--json-schema", string(bytes.TrimSpace(req.OutputSchema)))
 	}
-	return args, nil
+	return append(args, r.opts.ExtraArgs...), nil
 }
 
+// selectTools 决定本次运行的免确认工具。服务端配置了列表时它是上限：请求只能从中挑，不能加。
 func (r *ClaudeRunner) selectTools(requested []string) []string {
-	if len(requested) > 0 {
+	if len(requested) == 0 {
+		return r.opts.DefaultTools
+	}
+	if len(r.opts.DefaultTools) == 0 {
 		return requested
 	}
-	return r.opts.DefaultTools
+	var kept []string
+	for _, tool := range requested {
+		if slices.Contains(r.opts.DefaultTools, tool) {
+			kept = append(kept, tool)
+		}
+	}
+	return kept
 }
 
 func mergeSystemPrompt(base, extra string) string {
@@ -183,32 +218,16 @@ func (r *ClaudeRunner) resolveWorkDir(sub string) (string, error) {
 	return joined, nil
 }
 
-func (r *ClaudeRunner) buildChildEnv(ctx context.Context) []string {
-	env := os.Environ()
-	if tid, ok := reqctx.TraceIDFrom(ctx); ok {
-		env = append(env, "A2A_TRACE_ID="+tid)
-	}
-	if rid, ok := reqctx.RequestIDFrom(ctx); ok {
-		env = append(env, "A2A_REQUEST_ID="+rid)
-	}
-	hop := 0
-	if h, ok := reqctx.HopFrom(ctx); ok {
-		hop = h
-	}
-	env = append(env, "A2A_HOP="+strconv.Itoa(hop+1))
-	return env
-}
-
 func (r *ClaudeRunner) runProcess(
 	execCtx, parentCtx context.Context,
 	runID, workDir string,
-	args []string,
+	args, env []string,
 	onEvent StreamCallback,
 ) (*RunResult, error) {
 	startedAt := time.Now().UTC()
 	cmd := exec.Command(r.opts.Binary, args...)
 	cmd.Dir = workDir
-	cmd.Env = r.buildChildEnv(execCtx)
+	cmd.Env = env
 	cmd.Stdin = nil
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 

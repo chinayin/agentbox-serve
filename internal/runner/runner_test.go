@@ -181,15 +181,15 @@ done
 func TestRunStore_LifecycleAndCancel(t *testing.T) {
 	store := NewRunStore(2)
 	canceled := false
-	initial := store.Create("run_1", "agent", func() { canceled = true })
+	initial := store.Create("run_1", "agent", "", func() { canceled = true })
 	assert.Equal(t, StatusRunning, initial.Status)
 
-	snap, err := store.Cancel("run_1")
+	snap, err := store.Cancel("run_1", "")
 	require.NoError(t, err)
 	assert.True(t, canceled)
 	assert.Equal(t, StatusCanceled, snap.Status)
 
-	_, err = store.Cancel("run_missing")
+	_, err = store.Cancel("run_missing", "")
 	require.ErrorIs(t, err, ErrRunNotFound)
 }
 

@@ -28,7 +28,13 @@ type Executor struct {
 
 	mu       sync.Mutex
 	cancels  map[a2a.TaskID]context.CancelFunc
-	sessions map[string]string // A2A contextId -> Claude Code session_id
+	sessions map[sessionKey]string // （用户, A2A contextId）-> Claude Code session_id
+}
+
+// sessionKey 把会话归到用户名下：别的用户拿同一个 contextId 接不上这段会话。
+type sessionKey struct {
+	user      string
+	contextID string
 }
 
 // NewExecutor 创建 A2A 协议执行器。
@@ -40,7 +46,7 @@ func NewExecutor(agentName string, r Runner) *Executor {
 		agentName: agentName,
 		runner:    r,
 		cancels:   make(map[a2a.TaskID]context.CancelFunc),
-		sessions:  make(map[string]string),
+		sessions:  make(map[sessionKey]string),
 	}
 }
 
@@ -78,7 +84,7 @@ func (e *Executor) executeAndEmit(
 		return
 	}
 	if res.SessionID != "" && execCtx.ContextID != "" {
-		e.rememberSession(execCtx.ContextID, res.SessionID)
+		e.rememberSession(sessionKey{user: req.User, contextID: execCtx.ContextID}, res.SessionID)
 	}
 	if res.Status != runner.StatusSucceeded {
 		errMsg := res.Error
@@ -120,33 +126,25 @@ func (e *Executor) buildRunRequest(execCtx *a2asrv.ExecutorContext) (runner.RunR
 	if err != nil {
 		return runner.RunRequest{}, err
 	}
+	user, runEnv, err := identityFrom(execCtx.ServiceParams)
+	if err != nil {
+		return runner.RunRequest{}, err
+	}
 	req := runner.RunRequest{
 		Prompt:    prompt,
-		SessionID: e.lookupSession(execCtx.ContextID),
+		User:      user,
+		Env:       runEnv,
+		SessionID: e.lookupSession(sessionKey{user: user, contextID: execCtx.ContextID}),
 	}
 	applyMetadata(&req, execCtx.Metadata)
 	return req, nil
 }
 
 func extractPrompt(msg *a2a.Message) (string, error) {
-	if msg == nil || len(msg.Parts) == 0 {
+	if msg == nil {
 		return "", ErrEmptyMessage
 	}
-	var sections []string
-	for _, p := range msg.Parts {
-		if p == nil {
-			continue
-		}
-		if txt := strings.TrimSpace(p.Text()); txt != "" {
-			sections = append(sections, txt)
-			continue
-		}
-		if d := p.Data(); d != nil {
-			if raw, err := json.Marshal(d); err == nil {
-				sections = append(sections, string(raw))
-			}
-		}
-	}
+	sections := partsText(msg.Parts)
 	if len(sections) == 0 {
 		return "", ErrEmptyMessage
 	}
@@ -264,17 +262,17 @@ func (e *Executor) unregisterCancel(id a2a.TaskID, cancel context.CancelFunc) {
 	delete(e.cancels, id)
 }
 
-func (e *Executor) rememberSession(contextID, sessionID string) {
+func (e *Executor) rememberSession(key sessionKey, sessionID string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.sessions[contextID] = sessionID
+	e.sessions[key] = sessionID
 }
 
-func (e *Executor) lookupSession(contextID string) string {
-	if contextID == "" {
+func (e *Executor) lookupSession(key sessionKey) string {
+	if key.contextID == "" {
 		return ""
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.sessions[contextID]
+	return e.sessions[key]
 }

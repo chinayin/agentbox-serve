@@ -17,7 +17,15 @@ import (
 	"github.com/chinayin/agentbox-serve/internal/runner"
 )
 
+const (
+	defaultPermissionMode = "dontAsk"
+	bypassPermissionMode  = "bypassPermissions"
+)
+
 var placeholderPattern = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
+
+// errMultiUserBypass 表示多用户模式与跳过权限检查同时配置，两者互相矛盾。
+var errMultiUserBypass = errors.New("config: agent.userconfigroot cannot be combined with permissionmode bypassPermissions")
 
 // AppConfig 定义 agentbox-serve 的完整配置结构（遵循 gox/config 无下划线键名约定）。
 type AppConfig struct {
@@ -52,12 +60,20 @@ type SkillConfig struct {
 
 // AgentConfig 定义 Claude Code 执行护栏与 Agent 身份信息。
 type AgentConfig struct {
-	Name           string        `default:"agentbox" mapstructure:"name"`
-	Description    string        `default:"AgentBox Claude Code API and A2A service" mapstructure:"description"`
-	WorkDir        string        `default:"/workspace" mapstructure:"workdir"`
-	Binary         string        `default:"claude" mapstructure:"binary"`
-	PermissionMode string        `default:"bypassPermissions" mapstructure:"permissionmode"`
-	AllowedTools   []string      `mapstructure:"allowedtools"`
+	Name           string   `default:"agentbox" mapstructure:"name"`
+	Description    string   `default:"AgentBox Claude Code API and A2A service" mapstructure:"description"`
+	WorkDir        string   `default:"/workspace" mapstructure:"workdir"`
+	Binary         string   `default:"claude" mapstructure:"binary"`
+	PermissionMode string   `default:"dontAsk" mapstructure:"permissionmode"`
+	AllowedTools   []string `mapstructure:"allowedtools"`
+	// ExtraArgs 原样追加到 claude 命令行末尾，用来传服务端才能决定的开关（如 --tools、--strict-mcp-config）。
+	ExtraArgs []string `mapstructure:"extraargs"`
+	// PassEnv 是子进程可继承的环境变量白名单（条目以 * 结尾按前缀匹配）；为空表示全部继承。
+	PassEnv []string `mapstructure:"passenv"`
+	// RunEnv 是请求可以按次设置的环境变量名单。
+	RunEnv []string `mapstructure:"runenv"`
+	// UserConfigRoot 非空即启用多用户模式：请求必须带 user，每个用户用该目录下自己的 Claude 配置目录。
+	UserConfigRoot string        `mapstructure:"userconfigroot"`
 	SystemPrompt   string        `mapstructure:"systemprompt"`
 	MaxConcurrency int           `default:"4" mapstructure:"maxconcurrency"`
 	MaxBudgetUSD   float64       `default:"2.0" mapstructure:"maxbudgetusd"`
@@ -65,7 +81,7 @@ type AgentConfig struct {
 	Skills         []SkillConfig `mapstructure:"skills"`
 }
 
-// A2AConfig 定义 A2A 防环上限与对端地址列表。
+// A2AConfig 定义 A2A 防环上限与对端地址列表。Peers 非空时提供委派工具入口，模型只能委派给这里列出的对端。
 type A2AConfig struct {
 	MaxHops int      `default:"3" mapstructure:"maxhops"`
 	Peers   []string `mapstructure:"peers"`
@@ -82,7 +98,8 @@ func (c *AppConfig) SetDefaults(set goxconfig.DefaultOption) {
 	set("agent.name", "agentbox")
 	set("agent.workdir", "/workspace")
 	set("agent.binary", "claude")
-	set("agent.permissionmode", "bypassPermissions")
+	set("agent.permissionmode", defaultPermissionMode)
+	set("agent.userconfigroot", "")
 	set("agent.maxconcurrency", 4)
 	set("agent.maxbudgetusd", 2.0)
 	set("agent.timeoutseconds", 300)
@@ -109,7 +126,7 @@ func loadConfig(path string) (AppConfig, error) {
 		return cfg, fmt.Errorf("config: load %q: %w", path, err)
 	}
 	normalizeConfig(&cfg)
-	return cfg, nil
+	return cfg, validateConfig(cfg)
 }
 
 // loadTOMLConfig 解析 TOML 文件并展开其中的 ${VAR} 占位符，再交由 gox/config 叠加默认值与环境变量。
@@ -148,7 +165,7 @@ func loadYAMLBytes(data []byte) (AppConfig, error) {
 		return cfg, fmt.Errorf("config: load yaml: %w", err)
 	}
 	normalizeConfig(&cfg)
-	return cfg, nil
+	return cfg, validateConfig(cfg)
 }
 
 func expandPlaceholders(v any) any {
@@ -204,6 +221,19 @@ func normalizeConfig(cfg *AppConfig) {
 	}
 }
 
+// validateConfig 拒绝互相矛盾的组合。
+func validateConfig(cfg AppConfig) error {
+	if cfg.multiUser() && cfg.Agent.PermissionMode == bypassPermissionMode {
+		return errMultiUserBypass
+	}
+	return nil
+}
+
+// multiUser 表示是否启用多用户模式。
+func (c AppConfig) multiUser() bool {
+	return c.Agent.UserConfigRoot != ""
+}
+
 func (c AppConfig) runnerOptions() runner.Options {
 	timeout := time.Duration(c.Agent.TimeoutSeconds) * time.Second
 	maxTimeout := timeout * 2
@@ -216,6 +246,10 @@ func (c AppConfig) runnerOptions() runner.Options {
 		BaseWorkDir:    c.Agent.WorkDir,
 		PermissionMode: c.Agent.PermissionMode,
 		DefaultTools:   c.Agent.AllowedTools,
+		ExtraArgs:      c.Agent.ExtraArgs,
+		PassEnv:        c.Agent.PassEnv,
+		RunEnv:         c.Agent.RunEnv,
+		UserConfigRoot: c.Agent.UserConfigRoot,
 		SystemPrompt:   c.Agent.SystemPrompt,
 		MaxConcurrency: c.Agent.MaxConcurrency,
 		MaxBudgetUSD:   c.Agent.MaxBudgetUSD,

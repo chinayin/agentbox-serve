@@ -26,6 +26,7 @@ import (
 const (
 	readHeaderTimeout = 10 * time.Second
 	shutdownTimeout   = 15 * time.Second
+	mcpPath           = "/mcp"
 )
 
 var runCmd = &cobra.Command{
@@ -100,7 +101,7 @@ func initLogging(cfg LogConfig) (*goxlog.Logger, error) {
 
 func printStartupBanner(cmd *cobra.Command, cfg AppConfig) {
 	adapter := clicobra.NewAdapter(cmd)
-	cli.NewStartupWithAdapter(adapter).
+	startup := cli.NewStartupWithAdapter(adapter).
 		AutoAddFlags("help", "version").
 		AddSection(
 			cli.NewSection("Agent").
@@ -108,14 +109,20 @@ func printStartupBanner(cmd *cobra.Command, cfg AppConfig) {
 				Add("WorkDir", cfg.Agent.WorkDir).
 				Add("MaxConcurrency", cfg.Agent.MaxConcurrency).
 				Add("MaxHops", cfg.A2A.MaxHops).
-				Add("AuthEnabled", cfg.Server.Token != ""),
+				Add("AuthEnabled", cfg.Server.Token != "").
+				Add("MultiUser", cfg.multiUser()),
 		).
 		AddEndpoint("HTTP", cfg.Server.HTTP).
 		AddEndpoint("AgentCard", cfg.Server.PublicURL+a2asrv.WellKnownAgentCardPath).
 		AddEndpoint("A2A REST", cfg.Server.PublicURL+"/a2a").
-		AddEndpoint("A2A JSON-RPC", cfg.Server.PublicURL+"/a2a/rpc").
-		AddEndpoint("WebSocket", cfg.Server.PublicURL+"/v1/ws").
-		Print()
+		AddEndpoint("A2A JSON-RPC", cfg.Server.PublicURL+"/a2a/rpc")
+	if !cfg.multiUser() {
+		startup.AddEndpoint("WebSocket", cfg.Server.PublicURL+"/v1/ws")
+	}
+	if len(cfg.A2A.Peers) > 0 {
+		startup.AddEndpoint("Delegate MCP", cfg.Server.PublicURL+mcpPath)
+	}
+	startup.Print()
 }
 
 // buildEngine 集中注册全部路由与中间件，便于一眼审查鉴权边界。
@@ -137,28 +144,42 @@ func buildEngine(cfg AppConfig) *gin.Engine {
 
 	healthHandler := httpapi.NewHealthHandler(cfg.Agent.Name, version)
 	runsHandler := httpapi.NewRunsHandler(cfg.Agent.Name, claudeRunner, runStore)
-	wsHandler := httpapi.NewWSHandler(claudeRunner)
 
-	card := a2abridge.BuildAgentCard(cfg.cardSpec())
-	a2aExec := a2abridge.NewExecutor(cfg.Agent.Name, claudeRunner)
-	a2aReqHandler := a2asrv.NewHandler(a2aExec)
-	a2aMux := buildA2AMux(a2aReqHandler)
-
-	// 公开探针与标准 A2A 发现卡片（无需鉴权）
+	// 公开探针（无需鉴权）
 	engine.GET("/health/live", healthHandler.HandleHealth)
 	engine.GET("/health/ready", healthHandler.HandleHealth)
 	engine.GET("/healthz", healthHandler.HandleHealth)
-	engine.GET(a2asrv.WellKnownAgentCardPath, gin.WrapH(a2asrv.NewStaticAgentCardHandler(card)))
 
-	// 受 BearerAuth 与 HopGuard 保护的业务及 A2A 执行端点
+	// 受 BearerAuth 与 HopGuard 保护的业务端点
 	protected := engine.Group("", httpapi.BearerAuth(cfg.Server.Token), httpapi.HopGuard(cfg.A2A.MaxHops))
 	protected.POST("/v1/runs", runsHandler.HandleCreate)
 	protected.GET("/v1/runs/:id", runsHandler.HandleGet)
 	protected.POST("/v1/runs/:id/cancel", runsHandler.HandleCancel)
-	protected.GET("/v1/ws", wsHandler.HandleConnect)
-	protected.Any("/a2a/*path", gin.WrapH(a2aMux))
 
+	registerA2ARoutes(engine, protected, cfg, claudeRunner)
+
+	// WebSocket 是没有单次超时与预算的长驻进程，多用户模式下不提供。
+	if !cfg.multiUser() {
+		protected.GET("/v1/ws", httpapi.NewWSHandler(claudeRunner).HandleConnect)
+	}
+	// 委派工具给本机的 Claude Code 用：凭运行密钥进入，不走服务令牌，也不经 HopGuard（跳数取自该次运行）。
+	if len(cfg.A2A.Peers) > 0 {
+		peers := a2abridge.NewCallClient(a2abridge.NewStaticDiscoverer(cfg.A2A.Peers, nil), nil)
+		mcpHandler := httpapi.NewMCPHandler(cfg.Agent.Name, version, cfg.Server.Token, claudeRunner, peers)
+		engine.POST(mcpPath, mcpHandler.HandlePost)
+	}
 	return engine
+}
+
+// registerA2ARoutes 注册 A2A 发现卡片与执行端点。多用户模式下调用方必须在请求头里给出用户，
+// 否则执行器会以缺少用户为由让任务失败。
+func registerA2ARoutes(engine *gin.Engine, protected *gin.RouterGroup, cfg AppConfig, claudeRunner *runner.ClaudeRunner) {
+	card := a2abridge.BuildAgentCard(cfg.cardSpec())
+	a2aExec := a2abridge.NewExecutor(cfg.Agent.Name, claudeRunner)
+	a2aMux := buildA2AMux(a2asrv.NewHandler(a2aExec))
+
+	engine.GET(a2asrv.WellKnownAgentCardPath, gin.WrapH(a2asrv.NewStaticAgentCardHandler(card)))
+	protected.Any("/a2a/*path", gin.WrapH(a2aMux))
 }
 
 // buildA2AMux 将官方 JSON-RPC 绑定挂在 /a2a/rpc，将其余 /a2a/* 交给官方 HTTP+JSON REST 绑定。

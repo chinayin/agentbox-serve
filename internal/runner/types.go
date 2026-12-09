@@ -25,11 +25,19 @@ const (
 
 // Options 定义 ClaudeRunner 的服务端默认护栏与配置。
 type Options struct {
-	AgentName         string
-	Binary            string
-	BaseWorkDir       string
-	PermissionMode    string
-	DefaultTools      []string
+	AgentName      string
+	Binary         string
+	BaseWorkDir    string
+	PermissionMode string
+	DefaultTools   []string
+	// ExtraArgs 原样追加到 claude 命令行末尾，只能由服务端配置（如 --tools、--strict-mcp-config）。
+	ExtraArgs []string
+	// PassEnv 是子进程可继承的环境变量白名单，条目以 * 结尾时按前缀匹配；为空表示全部继承。
+	PassEnv []string
+	// RunEnv 是请求可以按次设置的环境变量名单。
+	RunEnv []string
+	// UserConfigRoot 非空即启用多用户模式：请求必须带用户，每个用户用自己的配置目录。
+	UserConfigRoot    string
 	SystemPrompt      string
 	MaxConcurrency    int
 	MaxBudgetUSD      float64
@@ -40,16 +48,18 @@ type Options struct {
 
 // RunRequest 描述一次对 Claude Code 的结构化调用入参。
 type RunRequest struct {
-	Prompt             string          `json:"prompt"`
-	SessionID          string          `json:"session_id,omitempty"`
-	Model              string          `json:"model,omitempty"`
-	WorkDir            string          `json:"workdir,omitempty"`
-	AppendSystemPrompt string          `json:"append_system_prompt,omitempty"`
-	AllowedTools       []string        `json:"allowed_tools,omitempty"`
-	OutputSchema       json.RawMessage `json:"output_schema,omitempty"`
-	MaxTurns           int             `json:"max_turns,omitempty"`
-	MaxBudgetUSD       *float64        `json:"max_budget_usd,omitempty"`
-	TimeoutSeconds     int             `json:"timeout_seconds,omitempty"`
+	Prompt             string            `json:"prompt"`
+	SessionID          string            `json:"session_id,omitempty"`
+	User               string            `json:"user,omitempty"`
+	Env                map[string]string `json:"env,omitempty"`
+	Model              string            `json:"model,omitempty"`
+	WorkDir            string            `json:"workdir,omitempty"`
+	AppendSystemPrompt string            `json:"append_system_prompt,omitempty"`
+	AllowedTools       []string          `json:"allowed_tools,omitempty"`
+	OutputSchema       json.RawMessage   `json:"output_schema,omitempty"`
+	MaxTurns           int               `json:"max_turns,omitempty"`
+	MaxBudgetUSD       *float64          `json:"max_budget_usd,omitempty"`
+	TimeoutSeconds     int               `json:"timeout_seconds,omitempty"`
 }
 
 // Usage 汇总单次推理的 token 与缓存命中用量。
@@ -64,6 +74,7 @@ type Usage struct {
 type RunResult struct {
 	RunID            string          `json:"run_id"`
 	Agent            string          `json:"agent"`
+	User             string          `json:"user,omitempty"`
 	Status           RunStatus       `json:"status"`
 	SessionID        string          `json:"session_id,omitempty"`
 	Result           string          `json:"result,omitempty"`
