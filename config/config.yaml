@@ -16,7 +16,9 @@ agent:
   description: "AgentBox Claude Code API and A2A service"
   workdir: "/workspace"
   binary: "claude"
-  permissionmode: "bypassPermissions"
+  # dontAsk：没有放行的工具一律拒绝。allowedtools 只免确认、不移除工具，
+  # 要让模型没有 shell，用 extraargs 传 --tools（见 README「权限与多用户」）。
+  permissionmode: "dontAsk"
   allowedtools:
     - "Read"
     - "Glob"
