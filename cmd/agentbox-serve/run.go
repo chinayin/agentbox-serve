@@ -26,6 +26,7 @@ import (
 const (
 	readHeaderTimeout = 10 * time.Second
 	shutdownTimeout   = 15 * time.Second
+	mcpPath           = "/mcp"
 )
 
 var runCmd = &cobra.Command{
@@ -111,13 +112,15 @@ func printStartupBanner(cmd *cobra.Command, cfg AppConfig) {
 				Add("AuthEnabled", cfg.Server.Token != "").
 				Add("MultiUser", cfg.multiUser()),
 		).
-		AddEndpoint("HTTP", cfg.Server.HTTP)
+		AddEndpoint("HTTP", cfg.Server.HTTP).
+		AddEndpoint("AgentCard", cfg.Server.PublicURL+a2asrv.WellKnownAgentCardPath).
+		AddEndpoint("A2A REST", cfg.Server.PublicURL+"/a2a").
+		AddEndpoint("A2A JSON-RPC", cfg.Server.PublicURL+"/a2a/rpc")
 	if !cfg.multiUser() {
-		startup.
-			AddEndpoint("AgentCard", cfg.Server.PublicURL+a2asrv.WellKnownAgentCardPath).
-			AddEndpoint("A2A REST", cfg.Server.PublicURL+"/a2a").
-			AddEndpoint("A2A JSON-RPC", cfg.Server.PublicURL+"/a2a/rpc").
-			AddEndpoint("WebSocket", cfg.Server.PublicURL+"/v1/ws")
+		startup.AddEndpoint("WebSocket", cfg.Server.PublicURL+"/v1/ws")
+	}
+	if len(cfg.A2A.Peers) > 0 {
+		startup.AddEndpoint("Delegate MCP", cfg.Server.PublicURL+mcpPath)
 	}
 	startup.Print()
 }
@@ -153,22 +156,29 @@ func buildEngine(cfg AppConfig) *gin.Engine {
 	protected.GET("/v1/runs/:id", runsHandler.HandleGet)
 	protected.POST("/v1/runs/:id/cancel", runsHandler.HandleCancel)
 
-	// 多用户模式只留 /v1/runs：WebSocket 是没有单次超时与预算的长驻进程，A2A 的调用方是
-	// 另一个由模型驱动的 agent，它声明的用户不可信。两者都不在这里注册。
+	registerA2ARoutes(engine, protected, cfg, claudeRunner)
+
+	// WebSocket 是没有单次超时与预算的长驻进程，多用户模式下不提供。
 	if !cfg.multiUser() {
-		registerSingleUserRoutes(engine, protected, cfg, claudeRunner)
+		protected.GET("/v1/ws", httpapi.NewWSHandler(claudeRunner).HandleConnect)
+	}
+	// 委派工具给本机的 Claude Code 用：凭运行密钥进入，不走服务令牌，也不经 HopGuard（跳数取自该次运行）。
+	if len(cfg.A2A.Peers) > 0 {
+		peers := a2abridge.NewCallClient(a2abridge.NewStaticDiscoverer(cfg.A2A.Peers, nil), nil)
+		mcpHandler := httpapi.NewMCPHandler(cfg.Agent.Name, version, cfg.Server.Token, claudeRunner, peers)
+		engine.POST(mcpPath, mcpHandler.HandlePost)
 	}
 	return engine
 }
 
-// registerSingleUserRoutes 注册只在单用户模式下提供的入口：A2A 发现卡片、A2A 执行端点、WebSocket。
-func registerSingleUserRoutes(engine *gin.Engine, protected *gin.RouterGroup, cfg AppConfig, claudeRunner *runner.ClaudeRunner) {
+// registerA2ARoutes 注册 A2A 发现卡片与执行端点。多用户模式下调用方必须在请求头里给出用户，
+// 否则执行器会以缺少用户为由让任务失败。
+func registerA2ARoutes(engine *gin.Engine, protected *gin.RouterGroup, cfg AppConfig, claudeRunner *runner.ClaudeRunner) {
 	card := a2abridge.BuildAgentCard(cfg.cardSpec())
 	a2aExec := a2abridge.NewExecutor(cfg.Agent.Name, claudeRunner)
 	a2aMux := buildA2AMux(a2asrv.NewHandler(a2aExec))
 
 	engine.GET(a2asrv.WellKnownAgentCardPath, gin.WrapH(a2asrv.NewStaticAgentCardHandler(card)))
-	protected.GET("/v1/ws", httpapi.NewWSHandler(claudeRunner).HandleConnect)
 	protected.Any("/a2a/*path", gin.WrapH(a2aMux))
 }
 

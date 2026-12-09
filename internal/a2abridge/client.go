@@ -26,6 +26,9 @@ type CallRequest struct {
 	AllowedTools []string
 	MaxBudgetUSD float64
 	Token        string
+	// User 与 RunEnv 是这次调用代表的最终用户及其按次变量，随请求头交给对端。
+	User   string
+	RunEnv map[string]string
 }
 
 // CallClient 基于官方 a2aclient 与 Discoverer 实现标准 A2A 出站调用。
@@ -46,6 +49,11 @@ func NewCallClient(discoverer Discoverer, httpClient *http.Client) *CallClient {
 		discoverer: discoverer,
 		httpClient: httpClient,
 	}
+}
+
+// Discover 列出已配置的对端及其 AgentCard。
+func (c *CallClient) Discover(ctx context.Context, skillID string) ([]PeerInfo, error) {
+	return c.discoverer.Discover(ctx, skillID)
 }
 
 // Send 先按目标名称或技能发现对端 AgentCard，再通过官方 A2A 协议发送消息并返回 Task/Message 结果。
@@ -70,7 +78,10 @@ func (c *CallClient) Send(ctx context.Context, req CallRequest) (a2a.SendMessage
 	}
 	defer func() { _ = client.Destroy() }()
 
-	callCtx := attachOutboundParams(ctx, req.Token)
+	callCtx, err := attachOutboundParams(ctx, req)
+	if err != nil {
+		return nil, err
+	}
 	msg := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart(req.Prompt))
 	msg.ContextID = req.ContextID
 
@@ -97,10 +108,10 @@ func pickPeerCard(peers []PeerInfo, targetName string) *a2a.AgentCard {
 	return nil
 }
 
-func attachOutboundParams(ctx context.Context, token string) context.Context {
+func attachOutboundParams(ctx context.Context, req CallRequest) (context.Context, error) {
 	params := a2aclient.ServiceParams{}
-	if token != "" {
-		params.Append("Authorization", "Bearer "+token)
+	if req.Token != "" {
+		params.Append("Authorization", "Bearer "+req.Token)
 	}
 	if rid, ok := reqctx.RequestIDFrom(ctx); ok {
 		params.Append("X-Request-Id", rid)
@@ -111,7 +122,10 @@ func attachOutboundParams(ctx context.Context, token string) context.Context {
 	if hop, ok := reqctx.HopFrom(ctx); ok && hop > 0 {
 		params.Append("X-A2A-Hop", strconv.Itoa(hop))
 	}
-	return a2aclient.AttachServiceParams(ctx, params)
+	if err := appendIdentity(params, req.User, req.RunEnv); err != nil {
+		return nil, err
+	}
+	return a2aclient.AttachServiceParams(ctx, params), nil
 }
 
 func buildOutboundMetadata(req CallRequest) map[string]any {

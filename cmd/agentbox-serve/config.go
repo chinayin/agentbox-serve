@@ -81,7 +81,7 @@ type AgentConfig struct {
 	Skills         []SkillConfig `mapstructure:"skills"`
 }
 
-// A2AConfig 定义 A2A 防环上限与对端地址列表。
+// A2AConfig 定义 A2A 防环上限与对端地址列表。Peers 非空时提供委派工具入口，模型只能委派给这里列出的对端。
 type A2AConfig struct {
 	MaxHops int      `default:"3" mapstructure:"maxhops"`
 	Peers   []string `mapstructure:"peers"`

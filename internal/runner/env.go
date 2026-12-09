@@ -53,11 +53,7 @@ func (r *ClaudeRunner) buildChildEnv(ctx context.Context, req RunRequest) ([]str
 	if rid, ok := reqctx.RequestIDFrom(ctx); ok {
 		env = append(env, "A2A_REQUEST_ID="+rid)
 	}
-	hop := 0
-	if h, ok := reqctx.HopFrom(ctx); ok {
-		hop = h
-	}
-	env = append(env, "A2A_HOP="+strconv.Itoa(hop+1))
+	env = append(env, "A2A_HOP="+strconv.Itoa(outboundHop(ctx)))
 
 	for name, value := range req.Env {
 		if !slices.Contains(r.opts.RunEnv, name) {

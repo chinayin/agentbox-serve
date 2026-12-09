@@ -30,6 +30,7 @@ const (
 type ClaudeRunner struct {
 	opts    Options
 	limiter *Limiter
+	scopes  *scopeRegistry
 }
 
 // NewClaudeRunner 创建 ClaudeRunner 实例并补全安全默认值。
@@ -55,6 +56,7 @@ func NewClaudeRunner(opts Options) *ClaudeRunner {
 	return &ClaudeRunner{
 		opts:    opts,
 		limiter: NewLimiter(opts.MaxConcurrency),
+		scopes:  newScopeRegistry(),
 	}
 }
 
@@ -84,6 +86,14 @@ func (r *ClaudeRunner) Execute(ctx context.Context, runID string, req RunRequest
 		return nil, err
 	}
 	defer release()
+
+	// 运行密钥写在最后：请求即使被允许设置同名变量，生效的也是服务端生成的这一个。
+	runKey, closeScope, err := r.scopes.open(newRunScope(ctx, req))
+	if err != nil {
+		return nil, err
+	}
+	defer closeScope()
+	env = append(env, runKeyEnvName+"="+runKey)
 
 	timeout := r.effectiveTimeout(req.TimeoutSeconds)
 	execCtx, cancel := context.WithTimeout(ctx, timeout)
